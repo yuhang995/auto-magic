@@ -99,6 +99,14 @@ def _load(root: Path, profile: Profile, task_id: str):
     return record
 
 
+def _holds_extension_connection(result: dict[str, Any]) -> bool:
+    """Timeout pauses keep the verified extension connected for the next resume."""
+    return result.get("status") == "paused" and any(
+        marker in str(result.get("message") or "")
+        for marker in ("超时", "长时间未能完成")
+    )
+
+
 @dataclass
 class _Attempt:
     """One reporting run for an existing task. Never reuse a finished event stream."""
@@ -377,6 +385,7 @@ def _launch(
         if record.task.new_environment or "provision" in record.state:
             with attempt.log.step("hub.provision"):
                 _provision(attempt, profile, progress, stop, hub)
+        keep_bridge = False
         with ads_browser.session(
             hub,
             record.task.environment,
@@ -386,6 +395,7 @@ def _launch(
             require_existing=pending and not recover_intro,
             progress=progress,
             trace=attempt.log.step,
+            keep_alive=lambda: keep_bridge,
         ) as (bridge, hold):
             if hold.group_code:
                 record.state["team"] = hold.group_code
@@ -430,6 +440,7 @@ def _launch(
                 stop,
                 intro_recovery_marker=hold.marker if recover_intro else None,
             )
+            keep_bridge = _holds_extension_connection(result)
     except Unconfirmed as exc:
         if attempt.last.step == "finish":
             raise

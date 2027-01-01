@@ -7,10 +7,11 @@
   const gmailOrigin = 'https://mail.google.com';
   const accounts = 'https://accounts.google.com';
   const editorUrl = api.getURL('newtab.html');
-  const loginRoute = /^\/(?:v[23]\/signin|signin(?:\/v[23])?)\/(accountchooser|identifier|challenge\/(?:pwd|selection|totp))\/?$/;
+  const loginRoute = /^\/(?:v[23]\/signin|signin(?:\/v[23])?)\/(accountchooser|identifier|challenge\/(?:pwd|selection|totp)|speedbump\/passkeyenrollment)\/?$/;
   const loginStates = {
     accountchooser: 'chooser', identifier: 'identifier', 'challenge/pwd': 'password',
     'challenge/selection': 'authenticator', 'challenge/totp': 'totp',
+    'speedbump/passkeyenrollment': 'passkey',
   };
   const loginReasons = new Set([
     'unsupported-page', 'security-check', 'page-warning', 'account-missing', 'account-mismatch',
@@ -73,7 +74,7 @@
     const expected = loginStates[route];
     const request = { type: 'auto-magic:google-login', action, email };
     if (action === 'submit') {
-      const choice = step === 'chooser' || step === 'authenticator';
+      const choice = step === 'chooser' || step === 'authenticator' || step === 'passkey';
       const validValue = choice ? value === undefined || value === '' : typeof value === 'string';
       if (step !== expected || doc.documentId !== documentId || owned.probe?.documentId !== documentId
           || owned.probe.state !== step || owned.attempted.has(step) || !validValue) {
@@ -437,6 +438,32 @@
     if (parent.error) return { stage: 'verification', error: parent.error };
     if (parent.hiddenVerificationFrame && !parent.manualFrame) return null;
     const request = command.request;
+    // Google Payments may ask to confirm a normalized address in a sibling
+    // modaliframe after the identity form is submitted. It is a continuation
+    // of the authorized identity action, not a new task or a payment.
+    const addressModal = doc.frames.find(frame => frame.parentFrameId === 0
+      && frame.documentId && frame.parentDocumentId === doc.documentId
+      && /^https:\/\/pay(?:ments)?\.google\.com\/gp\/w\/(?:u\/\d+\/)?modaliframe\/?(?:\?.*)?$/i.test(frame.url));
+    if (addressModal && command.op === 'page' && request.allowIdentity === true
+        && request.mode !== 'check' && ['read', 'advance'].includes(request.action)
+        && (request.params?.identity || request.action === 'advance')) {
+      const probe = await chrome.tabs.sendMessage(tabId, {
+        type: 'auto-magic:ads-signup-address', action: 'read',
+      }, { documentId: addressModal.documentId }).catch(() => null);
+      if (probe?.addressConfirm) {
+        if (request.action === 'advance' || request.params?.identity) {
+          await chrome.tabs.sendMessage(tabId, {
+            type: 'auto-magic:ads-signup-address', action: 'advance',
+          }, { documentId: addressModal.documentId }).catch(() => null);
+        }
+        return {
+          stage: 'identity', verification: 'required', identityStep: 'ssn', identityScope: 'personal',
+          ...(request.action === 'advance' ? { changed: true } : { addressConfirm: true }),
+          identity: parent.identity, documentId: doc.documentId, identityDocument: frames[0].documentId,
+          onPolicy: /^\/aw\/policy\/account\/?$/.test(doc.url.pathname),
+        };
+      }
+    }
     if (command.op === 'page' && request.allowIdentity === true && request.mode !== 'check'
         && parent.manualFrame && parent.matchedIdentityFrame && parent.identity?.cid) {
       const child = frames[0].documentId;
@@ -661,6 +688,8 @@
     library: '/apis/library/googleads.googleapis.com',
     metrics: '/apis/api/googleads.googleapis.com/metrics',
     overview: '/google/ads-apis/overview',
+    serviceaccounts: '/iam-admin/serviceaccounts',
+    serviceaccount: '/iam-admin/serviceaccounts/create',
   });
   const apiState = state => ({ state });
   const cloudPath = (url, project) => {
@@ -674,10 +703,14 @@
   };
 
   async function apiStep({ action, target, tab, cloudTab, screen, documentId, adminId, resolveAccount }) {
-    const { email, cid, project } = target || {};
+    const { email, cid, project, serviceAccount } = target || {};
     const locating = action === 'users' && !cloudTab;
     const discovering = locating && cid === '';
     if (!email || (!discovering && !/^\d{10}$/.test(cid)) || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)) {
+      return apiState('mismatch');
+    }
+    if (serviceAccount !== undefined && (typeof serviceAccount !== 'string'
+        || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]@[a-z][a-z0-9-]{4,28}[a-z0-9]\.iam\.gserviceaccount\.com$/.test(serviceAccount))) {
       return apiState('mismatch');
     }
     if (!tab && action === 'users') {
@@ -721,14 +754,53 @@
       return discovering ? { state: 'opened', tab, cid: observedCid } : { state: 'opened', tab };
     }
     const role = await chrome.tabs.sendMessage(tab, {
-      type: 'auto-magic:api-setup', action: 'read', cid, email,
+      type: 'auto-magic:api-setup', action: 'read', cid, email, ...(serviceAccount ? { serviceAccount } : {}),
     }, { documentId: owner.documentId }).catch(() => null);
     if (!role) return apiState('loading');
     if (role.state !== 'admin') return apiState(role.state);
     ownLoginTab(tab, email, ads);
     if (action === 'users') {
       if (discovering && !/^\d{10}$/.test(role.cid)) return apiState('mismatch');
-      return { state: 'admin', adminId: owner.documentId, tab, ...(discovering ? { cid: role.cid } : {}) };
+      return { state: 'admin', adminId: owner.documentId, tab, ...(discovering ? { cid: role.cid } : {}),
+        ...(serviceAccount ? { serviceAccountAdded: role.serviceAccountAdded === true } : {}) };
+    }
+    if (action === 'invite') {
+      if (screen !== 'users' || adminId !== owner.documentId || !serviceAccount) return apiState('mismatch');
+      ownLoginTab(tab, email, ads);
+      const invited = await chrome.tabs.sendMessage(tab, {
+        type: 'auto-magic:api-setup', action: 'invite', cid, email, project, serviceAccount,
+      }, { documentId: owner.documentId }).catch(() => null);
+      if (invited?.state === 'ready' && Number.isFinite(invited.x) && Number.isFinite(invited.y)) {
+        let attached = false;
+        try {
+          await chrome.debugger.attach({ tabId: tab }, '1.3');
+          attached = true;
+          const point = { x: invited.x, y: invited.y, button: 'left', clickCount: 1, pointerType: 'mouse' };
+          await chrome.debugger.sendCommand({ tabId: tab }, 'Input.dispatchMouseEvent', { ...point, type: 'mouseMoved', button: 'none', buttons: 0, clickCount: 0 });
+          await chrome.debugger.sendCommand({ tabId: tab }, 'Input.dispatchMouseEvent', { ...point, type: 'mousePressed', buttons: 1 });
+          await new Promise(resolve => setTimeout(resolve, 120));
+          await chrome.debugger.sendCommand({ tabId: tab }, 'Input.dispatchMouseEvent', { ...point, type: 'mouseReleased', buttons: 0 });
+          await new Promise(resolve => setTimeout(resolve, 350));
+          const afterClick = await chrome.tabs.sendMessage(tab, {
+            type: 'auto-magic:api-setup', action: 'read', cid, email, ...(serviceAccount ? { serviceAccount } : {}),
+          }, { documentId: owner.documentId }).catch(() => null);
+          if (afterClick?.state === 'manual') {
+            await chrome.debugger.sendCommand({ tabId: tab }, 'Input.dispatchKeyEvent', {
+              type: 'keyDown', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: '\r', unmodifiedText: '\r',
+            });
+            await chrome.debugger.sendCommand({ tabId: tab }, 'Input.dispatchKeyEvent', {
+              type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13,
+            });
+            await new Promise(resolve => setTimeout(resolve, 1200));
+          }
+          return { state: 'clicked', documentId: owner.documentId };
+        } catch {
+          return { state: 'manual', documentId: owner.documentId };
+        } finally {
+          if (attached) await chrome.debugger.detach({ tabId: tab }).catch(() => {});
+        }
+      }
+      return { state: invited?.state || 'loading', documentId: owner.documentId };
     }
     if (adminId !== owner.documentId || !Object.hasOwn(routes, screen)) return apiState('mismatch');
     if (cloudTab != null && (!Number.isInteger(cloudTab) || cloudTab <= 0 || tab === cloudTab)) {
@@ -754,13 +826,20 @@
       return { state: 'opened', cloudTab };
     }
     if (!current?.documentId || current.url.pathname !== routes[screen]) return apiState('loading');
-    const actions = { prepare: 'create', create: 'create', enable: 'library', apply: 'overview' };
-    if (action !== 'read' && (current.documentId !== documentId || actions[action] !== screen)) {
+    const actions = {
+      prepare: ['create', 'serviceaccount'],
+      create: ['create'],
+      enable: ['library'],
+      apply: ['overview'],
+      service: ['serviceaccount'],
+    };
+    if (action !== 'read' && (current.documentId !== documentId || !actions[action]?.includes(screen))) {
       return apiState('mismatch');
     }
+    const setup = ['create', 'serviceaccount', 'serviceaccounts'].includes(screen);
     const data = await chrome.tabs.sendMessage(cloudTab, {
-      type: screen === 'create' ? 'auto-magic:api-setup' : 'auto-magic:ads-cloud',
-      action, email, project,
+      type: setup ? 'auto-magic:api-setup' : 'auto-magic:ads-cloud',
+      action, email, project, ...(serviceAccount ? { serviceAccount } : {}),
     }, { documentId: current.documentId }).catch(() => null);
     return { state: data?.state || 'loading', documentId: current.documentId };
   }

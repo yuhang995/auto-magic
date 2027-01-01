@@ -49,7 +49,7 @@ STAGES = {
     "ads-target": {"workspace", "landing", "intro", "accounts"},
     "ads-business": {"business", "review", "link", "goal", "leave"},
     "ads-settings": {"settings"},
-    "ads-billing": {"payment", "terms", "billing", "created"},
+    "ads-billing": {"payment", "terms", "billing", "disclosure", "created"},
     "ads-verification": {"tag", "verification", "identity", "pay", "receipt"},
     "ads-review": {"reviewing", "verified", "rejected", "supplement"},
 }
@@ -141,18 +141,22 @@ ACTIONS_BY_ID = {
     "payment.card": "save_payment",
     "billing.profile": "submit_billing",
     "billing.submit": "submit_billing",
+    "disclosure.submit": "submit_billing",
     "pay": "pay",
     **{
         "identity." + part: "submit_identity"
         for part in (
             "start",
             "front",
+            "upload_front",
             "back",
+            "upload_back",
             "document",
             "eu",
             "organization",
             "payer",
             "address",
+            "address_confirm",
             "ssn",
         )
     },
@@ -169,6 +173,7 @@ READBACKS = {
     "settings": {"billing", "payment", "terms", "created"},
     "terms": {"billing", "payment", "created"},
     "billing.submit": {"created", "tag", "verification"},
+    "disclosure.submit": {"created", "tag", "verification", "identity", "reviewing", "verified", "rejected", "supplement"},
 }
 OBSERVATIONS = {
     "account": {"existing", "created", "signup"},
@@ -500,7 +505,10 @@ class Flow:
         if (
             not self.bound
             or ACTIONS_BY_ID.get(action) != grant
-            or ACTION_STAGES.get(grant) != page["stage"]
+            or (
+                ACTION_STAGES.get(grant) != page["stage"]
+                and not (grant == "submit_billing" and page["stage"] == "disclosure")
+            )
         ):
             raise Pause("当前控件无法匹配到预授权动作。")
         auth = self.record.task.authorization
@@ -1323,7 +1331,16 @@ class Flow:
                     return GRAPH_COMPLETE
                 self.record.save("已检测到 Google 账号创建回执。")
             if attempts >= 50 or stage_actions >= 50 or actions >= 240 or self.clock() >= deadline:
-                raise Pause("当前页面长时间未能完成，已暂停并保留原现场。")
+                # Slow Google forms and interactive verification must not end
+                # the run or disconnect the extension. Keep the same page and
+                # bridge alive, renew only the polling budget, and continue as
+                # soon as the operator completes the next page state.
+                self.progress(self.record.stage, "页面仍在处理，保持连接并继续等待下一步…")
+                attempts = 0
+                stage_actions = 0
+                actions = 0
+                deadline = self.clock() + PAGE_WAIT_SECONDS
+                next_notice = self.clock() + 10
             attempts += 1
             stage_actions += 1
             actions += 1

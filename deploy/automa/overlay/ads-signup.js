@@ -23,11 +23,19 @@ export const one = items => items.length === 1 ? items[0] : null;
 
 export function controlName(el) {
   const ids = el.getAttribute('aria-labelledby')?.split(/\s+/) ?? [];
-  return clean(el.getAttribute('aria-label'))
+  const own = clean(el.getAttribute('aria-label'))
     || clean(ids.map(id => document.getElementById(id)?.innerText).join(' '))
     || clean(Array.from(el.labels ?? [], title).join(' '))
-    || clean(el.getAttribute('placeholder'))
-    || title(el);
+    || clean(el.getAttribute('placeholder'));
+  if (own) return own;
+  // Some custom inputs (Material/Google addresses) carry no aria/label
+  // association; their visible field label is the nearest ancestor wrapper.
+  let parent = el.parentElement;
+  for (let depth = 0; depth < 4 && parent; depth += 1, parent = parent.parentElement) {
+    const nearby = clean(parent.innerText);
+    if (nearby && nearby.length <= 80) return nearby;
+  }
+  return title(el);
 }
 
 export function matches(root, selector, label) {
@@ -143,7 +151,7 @@ export function signupInterruption(root) {
 const TASK_ACTION = /^(?:(?:Start task|Continue task|Resume task|Start verification|Submit|Pay now)\b|开始任务|继续任务|恢复任务|开始验证|提交|立即付款)/i;
 const TASK_NOTICE = /\b(?:complete (?:these|the) tasks to get verified|complete verification tasks)\b|完成这些任务以便通过验证|完成验证任务/i;
 const READ_ERROR = /\b(?:something went wrong|an error occurred|please try again|couldn.t (?:save|submit))\b|请稍后重试|出错了|发生错误|出现错误|无法提交|无法保存/i;
-const START_TASK = /^(?:(?:Start task|Continue task|Resume task|Start verification)\b|开始任务|继续任务|恢复任务|开始验证)/i;
+const START_TASK = /^(?:(?:Start task|Continue task|Resume task|Start verification|Try again|Retry)\b|开始任务|继续任务|恢复任务|开始验证|重试)/i;
 const ORDINARY_TASK = /^Start task(?:\s*[:：]|\s+for\s+).*(?:EU political|organization|pays for|payment method)/i;
 const PERSONAL_TASK = /\b(?:SSN|social security|identity|identification|ID|document[s]?|passport|licen[cs]e|verify yourself|start verification)\b|社会保障|社保号|身份|证件|护照|驾照|本人|开始验证/i;
 
@@ -168,17 +176,53 @@ export function verificationTask(root) {
   const controls = taskControls(root, START_TASK);
   if (!controls.length) return null;
   const leaves = controls.filter(el => !controls.some(child => el !== child && el.contains(child)));
-  if (leaves.length !== 1) return { error: 'verification-ambiguous' };
-  const target = leaves[0];
-  const names = controls.flatMap(el => [controlName(el), title(el)]);
-  const row = target.closest('tr,li,[role="row"],[role="listitem"]');
-  if (names.some(name => PERSONAL_TASK.test(name)) || PERSONAL_TASK.test(title(row))) {
-    // Only the original executor may enable the scoped personal form.
-    if (!controls.every(enabled)) return { error: 'control-disabled' };
+  const label = el => [controlName(el), title(el)].join(' ');
+  const fullLabel = el => {
+    const row = el.closest('tr,li,[role="row"],[role="listitem"]');
+    return [controlName(el), title(el), title(row)].join(' ');
+  };
+  const available = leaves.filter(enabled);
+  const personal = available.filter(el => PERSONAL_TASK.test(fullLabel(el)));
+  let target = null;
+  if (personal.length === 1) {
+    target = personal[0];
+  } else if (personal.length > 1) {
+    return { error: 'verification-ambiguous' };
+  } else {
+    // The verification center can show several ordinary tasks together. The
+    // existing identity flow answers EU/organization/payer questions from the
+    // task's submitted profile; walk those supported tasks in the original
+    // signup order. Disabled tasks (for example SSN before prerequisites) are
+    // never clicked.
+    const preferences = [
+      /EU political ads?/i,
+      /organization/i,
+      /who pays for your ads|pays for your ads/i,
+      /Pay with your payment method/i,
+    ];
+    for (const preference of preferences) {
+      const candidates = available.filter(el => {
+        const name = label(el);
+        return ORDINARY_TASK.test(name) && preference.test(name);
+      });
+      if (candidates.length > 1) return { error: 'verification-ambiguous' };
+      if (candidates.length === 1) { target = candidates[0]; break; }
+    }
+  }
+  if (!target) {
+    if (leaves.length === 1) {
+      if (!enabled(leaves[0])) return { error: 'control-disabled' };
+      target = leaves[0];
+    } else {
+      return { error: 'verification-ambiguous' };
+    }
+  }
+  if (PERSONAL_TASK.test(fullLabel(target))) {
+    if (!enabled(target)) return { error: 'control-disabled' };
     return { manualVerification: true, target };
   }
-  if (!names.some(name => ORDINARY_TASK.test(name))) return { error: 'verification-unknown' };
-  if (!controls.every(enabled)) return { error: 'control-disabled' };
+  if (!ORDINARY_TASK.test(label(target))) return { error: 'verification-unknown' };
+  if (!enabled(target)) return { error: 'control-disabled' };
   return { target };
 }
 
@@ -194,6 +238,12 @@ export function verificationStatus(root) {
       || (/Under review|审核中/i.test(text) && /Advertiser verification|identity verification|广告客户验证/i.test(text))) {
     return 'reviewing';
   }
+  if (/Advertiser verification/i.test(text) && /Completed tasks/i.test(text)
+      && button(root, /^Reset verification$/i)
+      && [/questions about your organi[sz]ation/i, /European Union political ads/i,
+        /who pays for your ads/i, /confirmed your SSN number/i].every(pattern => pattern.test(text))) {
+    return 'verified';
+  }
   if (READ_ERROR.test(text) || all(root, '[aria-invalid="true"]').length) {
     return 'manual';
   }
@@ -203,12 +253,6 @@ export function verificationStatus(root) {
   // title() folds adjacent headings "Advertiser verification" and "Completed
   // tasks" onto one line. That pair requires the full checklist below.
   if (/\b(?:Advertiser verification completed(?!\s+tasks?\b)|Identity verified|Your verification was successful|Verification successful)\b|广告客户验证已完成|身份验证已通过/i.test(text)) {
-    return 'verified';
-  }
-  if (/Advertiser verification/i.test(text) && /Completed tasks/i.test(text)
-      && button(root, /^Reset verification$/i) && !/tasks to get verified/i.test(text)
-      && [/questions about your organi[sz]ation/i, /European Union political ads/i,
-        /who pays for your ads/i, /confirmed your SSN number/i].every(pattern => pattern.test(text))) {
     return 'verified';
   }
   return null;

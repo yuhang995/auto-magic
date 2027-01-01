@@ -25,17 +25,23 @@ PROJECT = FIXTURE["existing"]
 
 class Browser:
     def __init__(self, **overrides: str) -> None:
-        self.pages = {**FIXTURE["normal"], **overrides}
+        self.pages = {
+            **FIXTURE["normal"],
+            "serviceaccounts": "absent",
+            "serviceaccount": "blank",
+            **overrides,
+        }
         self.actions: list[str] = []
         self.project = ""
         self.lose = ""
         self.no_result = False
         self.starting = 0
         self.created_tabs = 0
+        self.service_account_added = False
 
     def send(self, op: str, **data: Any) -> dict[str, Any]:
         target = data["target"]
-        assert op == "api" and set(target) == {"email", "project", "cid"}
+        assert op == "api" and set(target) <= {"email", "project", "cid", "serviceAccount"}
         assert (target["email"], target["cid"]) == (FIXTURE["email"], FIXTURE["cid"])
         if self.project:
             assert self.project == target["project"]
@@ -49,7 +55,21 @@ class Browser:
             if self.starting:
                 self.starting -= 1
                 return {"state": "missing"}
-            return {"state": "admin", "adminId": "users", "tab": 12}
+            result = {"state": "admin", "adminId": "users", "tab": 12}
+            if "serviceAccount" in target:
+                result["serviceAccountAdded"] = self.service_account_added
+            return result
+        if action == "invite":
+            assert target["serviceAccount"] == (
+                "google-ads-api@" + target["project"] + ".iam.gserviceaccount.com"
+            )
+            assert data["screen"] == "users" and data["adminId"] == "users" and data["tab"] == 12
+            assert data["cloudTab"] == 13 and data["documentId"] == "users"
+            self.actions.append(action)
+            self.service_account_added = True
+            if self.lose == action:
+                raise Unconfirmed("模拟回执丢失")
+            return {"state": "clicked"}
         assert data["adminId"] == "users" and data["tab"] == 12
         screen = data["screen"]
         if action == "open":
@@ -61,12 +81,15 @@ class Browser:
         assert data["documentId"] == screen
         self.actions.append(action)
         if action == "prepare":
-            self.pages["create"] = "ready"
+            self.pages["serviceaccount" if screen == "serviceaccount" else "create"] = "ready"
             return {"state": "prepared"}
         if action == "enable":
             self.pages["library"] = "enabled"
         if action == "apply" and not self.no_result:
             self.pages["overview"] = "approved"
+        if action == "service":
+            assert screen == "serviceaccount"
+            self.pages["serviceaccounts"] = "created"
         if self.lose == action:
             raise Unconfirmed("模拟回执丢失")
         return {"state": "clicked"}
@@ -358,3 +381,49 @@ def test_intent_transaction_failure_keeps_memory_and_ledger_consistent(
     finally:
         with storage.writing(device.root) as db:
             db.execute("DROP TRIGGER IF EXISTS qa_fail")
+
+
+def test_service_account_followup_creates_then_invites_admin(device: SimpleNamespace) -> None:
+    record = new(
+        device, PROJECT, "apply_explorer", "create_service_account", "add_service_account_user"
+    )
+    browser = Browser(library="enabled", overview="approved")
+    assert run(record, browser) == "api_approved"
+    assert browser.actions == ["prepare", "service", "invite"]
+    job = record.state["api_job"]
+    assert job["service_account"] == "google-ads-api@" + PROJECT + ".iam.gserviceaccount.com"
+    assert job["service_account_user"] is True
+    assert job.get("waiting") is None and job.get("review") is None
+
+
+def test_service_account_create_lost_reply_is_confirmed_only_by_readback(
+    device: SimpleNamespace,
+) -> None:
+    record = new(
+        device, PROJECT, "create_service_account", "add_service_account_user"
+    )
+    browser = Browser(library="enabled", overview="approved")
+    browser.lose = "service"
+    with pytest.raises(Unconfirmed):
+        run(record, browser)
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    assert restored.state["api_job"]["waiting"] == "service"
+    assert run(restored, browser) == "api_approved"
+    assert browser.actions == ["prepare", "service", "invite"]
+    assert restored.state["api_job"]["service_account_user"] is True
+
+
+def test_invite_lost_reply_is_confirmed_without_reinviting(device: SimpleNamespace) -> None:
+    record = new(
+        device, PROJECT, "create_service_account", "add_service_account_user"
+    )
+    browser = Browser(library="enabled", overview="approved")
+    browser.lose = "invite"
+    with pytest.raises(Unconfirmed):
+        run(record, browser)
+    restored = ads._load(device.root, device.profile, record.task.task_id)
+    assert restored.state["api_job"]["waiting"] == "invite"
+    assert run(restored, browser) == "api_approved"
+    assert browser.actions == ["prepare", "service", "invite"]
+    with storage.writing(device.root) as db:
+        assert db.execute("SELECT COUNT(*) FROM ads_api_intents").fetchone()[0] == 2

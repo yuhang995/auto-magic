@@ -180,7 +180,8 @@
           while (occupied[headerIndex][column]) column += 1;
           const colspan = spanOf(cell, 'colSpan', 'aria-colspan');
           const rowspan = spanOf(cell, 'rowSpan', 'aria-rowspan');
-          const text = clean(cell.innerText ?? cell.textContent);
+          const rawHeader = clean(cell.innerText ?? cell.textContent);
+          const text = rawHeader.replace(/(?:^|\s)(?:help_outline|help|info|more_info)(?=\s|$)/gi, ' ').trim();
           if (ACCESS_HEADER.test(text)) access.push({ column, span: colspan });
           for (let r = headerIndex; r < headerIndex + rowspan; r += 1) {
             occupied[r] ||= [];

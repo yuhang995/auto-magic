@@ -19,6 +19,8 @@ API_ACTIONS = {
     "create_project": "创建独立 Cloud 项目",
     "enable_api": "启用 Google Ads API",
     "apply_explorer": "申请 Explorer 权限",
+    "create_service_account": "创建服务账号",
+    "add_service_account_user": "添加服务账号到 Ads 用户",
 }
 ACTIONS = {
     "settings": "确认账号设置",

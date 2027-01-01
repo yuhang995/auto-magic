@@ -29,6 +29,10 @@ _CONNECTION_ERRORS = (
     httpx.HTTPError,
     websocket.WebSocketException,
 )
+# Timeout pauses keep the already verified extension connection alive. The
+# next resume of the same environment reuses it instead of disconnecting and
+# opening a fresh bridge page.
+_HELD_BRIDGES = {}
 
 
 def _browser_endpoint(port: int) -> str:
@@ -185,6 +189,10 @@ class Bridge:
                     f"http://127.0.0.1:{self.port}/json/close/{self.target}", trust_env=False, timeout=2
                 )
 
+    def alive(self) -> bool:
+        """Whether the extension-owned page and its CDP websocket are still open."""
+        return self.ws is not None and bool(getattr(self.ws, "connected", False))
+
 
 @contextmanager
 def session(
@@ -198,6 +206,7 @@ def session(
     check_cancelled: Callable[[], None] = lambda: None,
     progress: Callable[[str], None] = lambda _: None,
     trace: Callable = nullcontext,
+    keep_alive: Callable[[], bool] = lambda: False,
 ) -> Iterator[tuple[Bridge, Hold]]:
     """Return a verified port and exclusive environment, keeping the session open on pause."""
     with hub.workflow(code):
@@ -264,9 +273,20 @@ def session(
         def guard() -> None:
             hub.check_preview(code, port, expected=hold)
 
+        key = (str(hub.data_dir), code)
+        held = _HELD_BRIDGES.pop(key, None)
+        bridge = None
+        if held is not None:
+            if held.alive() and held.port == port and held.version_name == plugin.version_name:
+                bridge = held
+                bridge.guard = guard
+            else:
+                with suppress(*_CONNECTION_ERRORS):
+                    held.close()
         try:
-            with trace("extension.connect"):
-                bridge = Bridge(port, guard, plugin.version_name)
+            if bridge is None:
+                with trace("extension.connect"):
+                    bridge = Bridge(port, guard, plugin.version_name)
         except ClientError as exc:
             if require_existing:
                 raise transport.Unconfirmed(f"{exc} 上次提交结果待核对，禁止重提。") from None
@@ -274,5 +294,8 @@ def session(
         try:
             yield bridge, hold
         finally:
-            with trace("extension.disconnect"):
-                bridge.close()
+            if keep_alive():
+                _HELD_BRIDGES[key] = bridge
+            else:
+                with trace("extension.disconnect"):
+                    bridge.close()

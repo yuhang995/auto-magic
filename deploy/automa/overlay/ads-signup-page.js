@@ -33,7 +33,7 @@ function progressDigest(value) {
   return (hash >>> 0).toString(16).padStart(8, '0');
 }
 
-function pageProgressKey(stage) {
+function pageProgressKey(stage, redactValues = false) {
   try {
     const root = activeRoot() || document.body;
     if (!root) return '';
@@ -42,7 +42,9 @@ function pageProgressKey(stage) {
       if (!verificationVisible(el)) continue;
       parts.push([
         el.tagName, el.type || '', clean(controlName(el)), clean(el.getAttribute('aria-label')),
-        el.checked === true ? '1' : '0', clean(el.value ?? ''), el.getAttribute('aria-expanded') || '',
+        el.checked === true ? '1' : '0',
+        redactValues ? (el.value ? (el.tagName === 'SELECT' ? 'selected' : 'filled:' + String(el.value).length) : '') : clean(el.value ?? ''),
+        el.getAttribute('aria-expanded') || '',
         el.getAttribute('aria-invalid') || '', el.disabled ? '1' : '0', el.files ? String(el.files.length) : '',
       ].join('~'));
     }
@@ -91,12 +93,34 @@ function click(element, required, actionId) {
   return advance(() => element.click(), required, actionId);
 }
 
+function addressConfirmModal(request) {
+  if (!['https://pay.google.com', 'https://payments.google.com'].includes(location.origin)
+      || !/^\/gp\/w\/(?:u\/\d+\/)?modaliframe\/?$/i.test(location.pathname)) return blocked('unsupported-frame');
+  const root = activeRoot();
+  if (!root) return blocked('ambiguous-dialog');
+  const text = title(root);
+  if (!/^(?:Confirm your address|确认您的地址)\b/i.test(text)) return { addressConfirm: false };
+  const suggested = matches(root, RADIO, /^(?:Suggested address|建议的地址)\b/i);
+  if (suggested.length !== 1) return { addressConfirm: true, error: 'address-choice-ambiguous' };
+  if (request.action !== 'advance') return { addressConfirm: true };
+  if (!chosen(suggested[0])) return { ...click(suggested[0]), addressConfirm: true };
+  const confirm = button(root, /^(?:Confirm|确认)$/i);
+  if (!confirm) return { addressConfirm: true, error: 'control-missing' };
+  if (!enabled(confirm)) return { addressConfirm: true, busy: true };
+  confirm.click();
+  return { addressConfirm: true, changed: true };
+}
+
 function setValue(input, value) {
   if (!enabled(input) || input.readOnly) return blocked('field-disabled');
   return advance(() => {
     const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     Object.getOwnPropertyDescriptor(prototype, 'value').set.call(input, value);
     input.dispatchEvent(new Event('input', { bubbles: true }));
+    // Google address/city/zip comboboxes clear a programmatically set value
+    // when change/blur fires before a suggestion is chosen. Real typing emits
+    // input events only; keep the value focused for the page to accept it.
+    if (input.matches('[role="combobox"],[aria-autocomplete="list"]')) return;
     input.dispatchEvent(new Event('change', { bubbles: true }));
     input.blur();
   });
@@ -259,8 +283,14 @@ function settings(root, params, selectors) {
 }
 
 function radioChoice(group, label) {
-  const radio = find(group, RADIO, label);
-  if (!radio) return blocked('choice-ambiguous');
+  const options = all(group, RADIO + ',material-radio,mat-radio-button').map(el => ({
+    el,
+    label: clean(title(el) || controlName(el)).replace(/\bradio_button_(?:un)?checked\b/gi, '').trim(),
+  })).filter(option => option.label);
+  const matching = options.filter(option => label.test(option.label));
+  const unique = matching.filter(option => !matching.some(other => option !== other && option.el.contains(other.el)));
+  if (unique.length !== 1) return blocked('choice-ambiguous');
+  const radio = unique[0].el;
   return chosen(radio) ? null : click(radio);
 }
 
@@ -276,8 +306,19 @@ const personalFields = [
   ['state', /^(?:State|State\/Province|州|州\/省)$/i],
   ['zip', /^(?:Zip(?: code)?|Postal code|邮政编码|邮编)$/i],
   ['dob', /^(?:Date of birth|Birth date|出生日期)$/i],
-  ['ssn', /^(?:Last (?:4|four) (?:numbers|digits)|(?:(?:Last (?:4|four) (?:numbers|digits) of (?:your )?)?(?:Social Security number|SSN)(?: \(SSN\))?|社会保障号))$/i],
+  ['ssn', /^(?:Last (?:4|four) (?:numbers|digits)|.*\b(?:SSN|Social Security number|ITIN)\b.*|.*社会保障号.*)$/i],
 ];
+const US_STATES = {
+  AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado',
+  CT: 'Connecticut', DE: 'Delaware', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho',
+  IL: 'Illinois', IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana',
+  ME: 'Maine', MD: 'Maryland', MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi',
+  MO: 'Missouri', MT: 'Montana', NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey',
+  NM: 'New Mexico', NY: 'New York', NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma',
+  OR: 'Oregon', PA: 'Pennsylvania', RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota',
+  TN: 'Tennessee', TX: 'Texas', UT: 'Utah', VT: 'Vermont', VA: 'Virginia', WA: 'Washington',
+  WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming', DC: 'District of Columbia',
+};
 const paymentFields = [
   ['card_number', /^(?:Card number|卡号|信用卡号码)$/i],
   ['expiry', /^(?:MM\s*\/\s*YY|Expiration date(?:, 2 digit month, 2 digit year)?|有效期)$/i],
@@ -294,7 +335,10 @@ function fieldValue(field, key, raw) {
     const [year, month, day] = raw.split('-');
     return month + '/' + day + '/' + year;
   }
-  if (key === 'ssn' && /^Last (?:4|four) (?:numbers|digits)/i.test(controlName(field))) return raw.slice(-4);
+  if (key === 'ssn') {
+    if (/^Last (?:4|four) (?:numbers|digits)/i.test(controlName(field))) return raw.slice(-4);
+    return raw.replace(/[\s-]/g, '');
+  }
   return raw;
 }
 
@@ -314,8 +358,11 @@ function fill(root, fields, data, required, scope, selectors) {
     if (key === 'ssn' && !/^Last (?:4|four)/i.test(controlName(input)) && value.length !== 9) {
       return blocked('field-required');
     }
-    if (input.matches(SELECT)) {
-      const option = selectOption(input, (name, id) => name === value || id === value);
+    if (input.matches(SELECT) && !input.matches('input,textarea')) {
+      const stateName = key === 'state' && /^[A-Za-z]{2}$/.test(value)
+        ? (US_STATES[value.toUpperCase()] || '') : '';
+      const option = selectOption(input, (name, id) => name === value || id === value
+        || (Boolean(stateName) && name.toLowerCase() === stateName.toLowerCase()));
       if (option) return option;
       continue;
     }
@@ -324,7 +371,9 @@ function fill(root, fields, data, required, scope, selectors) {
     }
     const compare = ['card_number', 'expiry', 'ssn'].includes(key)
       ? text => clean(text).replace(/[\s-]/g, '') : clean;
-    if (compare(input.value) !== compare(value)) return setValue(input, value);
+    const maskedSsn = key === 'ssn' && /^[•●*·]+$/.test(compare(input.value))
+      && compare(input.value).length === compare(value).length;
+    if (!maskedSsn && compare(input.value) !== compare(value)) return setValue(input, value);
     if (input.getAttribute('aria-invalid') === 'true' || !input.validity.valid) return blocked('field-invalid');
   }
   if (!required.every(key => found.has(key))) return blocked('field-missing');
@@ -339,6 +388,24 @@ const PROFILE_TYPE = /^(?:Profile type|Account type|资料类型|账号类型)(?
 const BILLING_DIALOG = /Create (?:a |new )?payments profile|Add payment method|Add credit or debit card|创建付款资料|添加付款方式|添加信用卡或借记卡/i;
 const BILLING_CONFIRMATION = /By continuing, you agree to the Google Ads Terms|Confirm your account and payment settings|Want personalized guidance|确认您的(?:账号|账户)和付款设置|个性化指导/i;
 const SAVED_CARD = /ending in\s*\d{4}\s*Change|Payment method saved|(?:Visa|Mastercard|American Express|Discover)\s*[•*·]{2,}\s*\d{4}\s*Change/i;
+
+function disclosure(root, params) {
+  const expected = clean(params?.identity?.full_name || params?.billing?.name || '').toLowerCase();
+  if (!expected) return missing('identity');
+  const options = all(root, RADIO + ',material-radio,mat-radio-button').map(el => ({
+    el,
+    label: clean(title(el) || controlName(el)).replace(/\bradio_button_(?:un)?checked\b/gi, '').trim(),
+  })).filter(option => option.label);
+  const matches = options.filter(option => {
+    const label = option.label.toLowerCase();
+    return label === expected || label.startsWith(expected + ' ');
+  });
+  const unique = matches.filter(option => !matches.some(other => option !== other && option.el.contains(other.el)));
+  if (unique.length !== 1) return blocked('choice-unavailable');
+  if (!chosen(unique[0].el)) return click(unique[0].el);
+  const submit = one(matches(root, BUTTON, /^(?:Submit|提交)$/i));
+  return click(submit, 'submit_billing', 'disclosure.submit');
+}
 
 function billing(root, params, selectors, allowOuterBilling = false) {
   const submit = namedButton(root, SUBMIT, selectors, 'billing.submit');
@@ -449,7 +516,7 @@ function observePaymentFrame(request) {
 }
 
 // Recognize a personal task without sending any data on the initial probe.
-const DOCUMENT_TYPE = /^(?:ID type|Select ID type|Document type|证件类型)$/i;
+const DOCUMENT_TYPE = /^(?:ID type|Select ID type|Document type|证件类型)\b/i;
 const PERSONAL_CHALLENGE = /live selfie|face scan|capture your face|liveness|人脸识别|活体检测/i;
 
 function personalVerification(root, policy) {
@@ -460,7 +527,8 @@ function personalVerification(root, policy) {
 }
 
 const assignedFiles = new WeakMap();
-function upload(input, file, side) {
+const uploadedSides = new Set();
+function upload(input, file, side, actionId = '') {
   if (!file || !['image/jpeg', 'image/png'].includes(file.mimeType) || typeof file.data !== 'string'
       || !file.data.length || file.data.length > 16 * 1024 * 1024) return blocked('document-invalid');
   if (!input.isConnected || input.matches(':disabled') || input.multiple) return blocked('document-control');
@@ -472,6 +540,7 @@ function upload(input, file, side) {
     if (assignedFiles.get(input) !== existing || existing.name !== filename || existing.type !== file.mimeType || existing.size !== bytes.length) {
       return blocked('document-unconfirmed');
     }
+    uploadedSides.add(side);
     return null;
   }
   return advance(() => {
@@ -481,7 +550,7 @@ function upload(input, file, side) {
     assignedFiles.set(input, input.files[0]);
     input.dispatchEvent(new Event('input', { bubbles: true }));
     input.dispatchEvent(new Event('change', { bubbles: true }));
-  }, 'submit_identity', 'identity.' + side);
+  }, 'submit_identity', actionId || 'identity.' + side);
 }
 
 function documentForm(root, data) {
@@ -497,7 +566,32 @@ function documentForm(root, data) {
     if (choice) return choice;
   }
   const inputs = all(root, 'input[type="file"]');
-  if (inputs.length !== (passport ? 1 : 2)) return blocked('document-control');
+  const expectedInputs = passport ? 1 : 2;
+  const uploadButtons = all(root, 'button').filter(el => enabled(el) && verificationVisible(el)
+    && /(?:^|\s)Upload$/i.test(title(el)));
+  const labelledInputs = inputs.length === expectedInputs
+    && inputs.every(el => /(?:Front of ID|Back of ID|Passport|证件正面|证件背面|护照)$/i.test(controlName(el)));
+  if (!labelledInputs && (uploadButtons.length || inputs.length || uploadedSides.size)) {
+    const sides = passport ? ['front'] : ['front', 'back'];
+    for (const input of inputs) {
+      const existing = assignedFiles.get(input);
+      if (existing && input.files.length && input.files[0] === existing) {
+        if (existing.name.includes('-front.')) uploadedSides.add('front');
+        if (existing.name.includes('-back.')) uploadedSides.add('back');
+      }
+    }
+    const remaining = sides.find(side => !uploadedSides.has(side));
+    if (remaining) {
+      const empty = inputs.find(el => !el.files.length);
+      if (empty) return upload(empty, data[remaining], remaining, 'identity.upload_' + remaining);
+      if (!uploadButtons.length) return blocked('document-control');
+      return click(uploadButtons[0], 'submit_identity', 'identity.' + remaining);
+    }
+    return click(button(root, /^(?:Next|Submit|下一步|提交)$/i), 'submit_identity', 'identity.document');
+  }
+  if (inputs.length !== expectedInputs) {
+    return blocked('document-control');
+  }
   const sides = passport ? ['front'] : ['front', 'back'];
   const fields = {};
   for (const side of sides) {
@@ -533,15 +627,28 @@ function identityForm(root, params, selectors) {
     return booleanChoice(root, data.eu_political) || submit('eu');
   }
   if (kind === 'organization') {
-    const nameOption = data.full_name && find(root, RADIO, data.full_name);
+    const wanted = clean(data.full_name || '').toLowerCase();
+    const nameOptions = all(root, RADIO + ',material-radio,mat-radio-button').map(el => ({
+      el,
+      label: clean(title(el) || controlName(el)).replace(/\bradio_button_(?:un)?checked\b/gi, '').trim(),
+    })).filter(option => option.label);
+    const nameOption = wanted ? nameOptions.find(option => {
+      const label = option.label.toLowerCase();
+      return label === wanted || label.startsWith(wanted + ' ');
+    })?.el : null;
     if (nameOption && !chosen(nameOption)) return click(nameOption);
     if (!nameOption && /What legal name should appear/i.test(text)) return blocked('identity-name');
     return booleanChoice(root, data.manages_others) || submit('organization');
   }
   if (kind === 'payer') {
     if (data.payer_self !== true || !data.full_name) return blocked('payer-manual');
-    const own = one(all(root, RADIO).filter(el =>
-      controlName(el).toLowerCase().startsWith(data.full_name.toLowerCase() + ' pays for ')));
+    const wanted = clean(data.full_name).toLowerCase();
+    const ownOptions = all(root, RADIO + ',material-radio,mat-radio-button').map(el => ({
+      el,
+      label: clean(title(el) || controlName(el)).replace(/\bradio_button_(?:un)?checked\b/gi, '').trim().toLowerCase(),
+    })).filter(option => option.label);
+    const own = one(ownOptions.filter(option =>
+      option.label.startsWith(wanted + ' pays for ') || option.label.startsWith(wanted + ' is paying for ')).map(option => option.el));
     return own && chosen(own) ? submit('payer') : click(own);
   }
   const hasDocuments = all(root, 'input[type="file"]').length > 0 || matches(root, SELECT, DOCUMENT_TYPE).length > 0;
@@ -551,9 +658,11 @@ function identityForm(root, params, selectors) {
   const family = matches(root, FIELD, /^(?:Last name|Family name|姓氏)$/i);
   if (given.length || family.length) {
     const names = clean(data.full_name).split(' ');
-    if (given.length !== 1 || family.length !== 1 || names.length !== 2) return blocked('field-required');
+    if (given.length !== 1 || family.length !== 1 || names.length < 2) return blocked('field-required');
+    const givenName = names.slice(0, -1).join(' ');
+    const familyName = names.at(-1);
     const splitName = fill(root, [['given', /^(?:First name|Given name|名字)$/i],
-      ['family', /^(?:Last name|Family name|姓氏)$/i]], {given:names[0], family:names[1]},
+      ['family', /^(?:Last name|Family name|姓氏)$/i]], {given:givenName, family:familyName},
       ['given','family'], 'identity', selectors);
     if (splitName) return splitName;
   }
@@ -566,6 +675,39 @@ function identityForm(root, params, selectors) {
 
 // Only allow known fields after the executor verified this Ads account, scope and document.
 function identityPage(root, request) {
+  const confirmTitle = /\bConfirm your address\b|确认您的地址/i.test(title(root));
+  const addressConfirmButton = confirmTitle ? button(root, /^(?:Confirm|确认)$/i) : null;
+  if (confirmTitle && addressConfirmButton) {
+    const confirmState = { stage: 'identity', verification: 'required', identityStep: 'address',
+      identityScope: 'personal', identityFields: [] };
+    if (request.mode === 'check' || request.allowIdentity !== true) {
+      return { stage: 'verification', verification: 'required', manualVerification: true };
+    }
+    if (request.probeOnly) return confirmState;
+    if (request.operation) return { ...confirmState, error: 'stage-changed' };
+    const suggested = one(matches(root, RADIO, /^(?:Suggested address|建议的地址)\b/i));
+    return { ...confirmState, ...advance(() => {
+      if (suggested && !chosen(suggested)) suggested.click();
+      addressConfirmButton.click();
+    }, 'submit_identity', 'identity.address_confirm') };
+  }
+  const uploadInstead = button(root, /^(?:Upload your ID instead|上传证件代替|改用上传证件)$/i);
+  if (uploadInstead) {
+    const fallbackState = {
+      stage: 'identity', verification: 'required', identityScope: 'document', identityStep: 'document',
+      identityFields: ['document_type', 'front', 'back'],
+    };
+    if (request.mode === 'check' || request.allowIdentity !== true) {
+      return { stage: 'verification', verification: 'required', manualVerification: true };
+    }
+    if (request.probeOnly) return fallbackState;
+    if (request.operation || (request.params.identity
+        && (request.identityScope !== fallbackState.identityScope
+          || JSON.stringify(request.identityFields) !== JSON.stringify(fallbackState.identityFields)))) {
+      return { ...fallbackState, error: 'stage-changed' };
+    }
+    return { ...fallbackState, ...click(uploadInstead, 'submit_identity', 'identity.document') };
+  }
   const file = all(root, 'input[type="file"]').length;
   const ssn = matches(root, FIELD, personalFields[6][1]).length;
   const address = matches(root, FIELD, personalFields[1][1]).length;
@@ -682,6 +824,7 @@ function classify(root, signup, policy) {
       return 'review';
     }
     if (/Confirm your account settings|确认您的账号设置|确认您的账户设置/i.test(text)) return 'settings';
+    if (/What legal name should appear in the ad disclosure|Answer a few questions about your organization/i.test(text)) return 'disclosure';
     if (/Tell us about your business/i.test(text) || (SITE_PATH.test(location.pathname)
         && matches(root, 'input', SITE_URL).length)) return 'business';
     if (linkKey(root)) return 'link';
@@ -704,6 +847,11 @@ function classify(root, signup, policy) {
     if (/Payment successful|付款成功|支付成功/i.test(text) && /Amount paid|Paid amount|已付金额|实付金额|付款金额/i.test(text)) return 'receipt';
     const status = verificationStatus(root);
     if (status && status !== 'required') return status;
+    // The verification center can mention "answer a question about who pays
+    // for your ads" in explanatory copy. If Start task controls are still on
+    // screen, this is the task list, not the questionnaire itself.
+    if (policy && all(root, BUTTON).some(el =>
+      START_TASK.test(controlName(el)) || START_TASK.test(title(el)))) return 'verification';
     if (policy && question(text)) return 'identity';
     if (policy && (status === 'required' || /Advertiser verification|广告客户验证/i.test(text))) return 'verification';
   }
@@ -785,6 +933,7 @@ function nextAction(stage, root, params, selectors, allowOuterBilling) {
     case 'goal': return managedClick(root, 'goal.account', selectors);
     case 'leave': return managedClick(root, 'leave.confirm', selectors);
     case 'settings': return settings(root, params, selectors);
+    case 'disclosure': return disclosure(root, params);
     case 'billing': return billing(root, params, selectors, allowOuterBilling);
     case 'payment': return payment(root, params, selectors);
     case 'terms': return click(find(root, CHECKBOX, TERMS), 'terms', 'terms');
@@ -929,6 +1078,7 @@ function blockedAction(request, plan) {
 }
 
 export async function handleSignup(request) {
+  if (request?.type === TYPE + '-address') return addressConfirmModal(request);
   if (request?.action === 'select-account' && window.top === window
       && location.origin === 'https://ads.google.com' && location.pathname === '/nav/selectaccount') {
     const destination = accountDestination(request.params);
@@ -944,7 +1094,12 @@ export async function handleSignup(request) {
   if (request.action === 'read') {
     const { run, ...publicState } = plan;
     if (plan.stage && !['unknown', 'loading'].includes(plan.stage)) {
-      const progressKey = ['payment','billing','identity','verification','pay','receipt'].includes(plan.stage) ? '' : pageProgressKey(plan.stage);
+      // Payment/billing forms are slow multi-action flows. Keep a progress
+      // fingerprint so real field/dialog progress renews the executor budget,
+      // but never expose or hash sensitive values: only filled/empty state and
+      // length are included for those stages.
+      const sensitive = ['payment','billing','identity','verification','pay','receipt'].includes(plan.stage);
+      const progressKey = pageProgressKey(plan.stage, sensitive);
       if (progressKey) publicState.progressKey = progressKey;
     }
     return publicState;
@@ -967,7 +1122,7 @@ export async function handleSignup(request) {
 }
 
 chrome.runtime.onMessage.addListener((request, sender, respond) => {
-  if (![TYPE, TYPE + '-frame', TYPE + '-identity'].includes(request?.type) || sender.id !== chrome.runtime.id
+  if (![TYPE, TYPE + '-frame', TYPE + '-identity', TYPE + '-address'].includes(request?.type) || sender.id !== chrome.runtime.id
       || sender.url !== chrome.runtime.getURL('auto-magic.html')) return;
   handleSignup(request).then(respond, () => respond({ stage: 'unknown', error: 'page-unavailable', identity: {} }));
   return true;

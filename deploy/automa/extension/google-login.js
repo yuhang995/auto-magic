@@ -3,7 +3,7 @@
   'use strict';
   if (window !== window.top || location.origin !== 'https://accounts.google.com') return;
 
-  const route = /^\/(?:v[23]\/signin|signin(?:\/v[23])?)\/(accountchooser|identifier|challenge\/(?:pwd|selection|totp))\/?$/;
+  const route = /^\/(?:v[23]\/signin|signin(?:\/v[23])?)\/(accountchooser|identifier|challenge\/(?:pwd|selection|totp)|speedbump\/passkeyenrollment)\/?$/;
   const emailToken = /[a-z0-9_.+%-]+@[a-z0-9.-]+\.[a-z]{2,}/gi;
   const address = new RegExp('^' + emailToken.source + '$', 'i');
   const actions = 'button,[role=button],[role=link]';
@@ -26,6 +26,7 @@
   const stages = {
     accountchooser: 'chooser', identifier: 'identifier', 'challenge/pwd': 'password',
     'challenge/selection': 'authenticator', 'challenge/totp': 'totp',
+    'speedbump/passkeyenrollment': 'passkey',
   };
   const submitted = new Set();
 
@@ -93,6 +94,20 @@
     return leaves.length === 1 ? leaves[0] : null;
   }
 
+  function passkeyProblem(email) {
+    const found = [...new Set((document.body.innerText || '').toLowerCase().match(emailToken) || [])];
+    if (!found.length) return 'account-missing';
+    if (found.length !== 1 || found[0] !== email) return 'account-mismatch';
+    return null;
+  }
+
+  function passkeyDismiss() {
+    const options = shown(actions).filter(el => enabled(el)
+      && /^(?:Not now|现在不|暂不|稍后再说)$/i.test((el.innerText || el.textContent).trim().replace(/\s+/g, ' ')));
+    // Avoid counting nested wrappers that display the same action text.
+    return options.filter(el => !options.some(other => el !== other && el.contains(other)));
+  }
+
   const manual = reason => ({ state: 'manual', reason });
 
   function inspect(email) {
@@ -108,6 +123,13 @@
     }
     const state = stages[page];
     if (submitted.has(state)) return { state: 'loading' };
+    if (state === 'passkey') {
+      const problem = passkeyProblem(email);
+      if (problem) return manual(problem);
+      const choices = passkeyDismiss();
+      if (choices.length !== 1) return manual(choices.length ? 'choice-unavailable' : 'control-missing');
+      return { state, button: choices[0] };
+    }
     if (state !== 'identifier' && state !== 'chooser') {
       const problem = accountProblem(email);
       if (problem) return manual(problem);

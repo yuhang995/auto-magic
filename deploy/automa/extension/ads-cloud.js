@@ -115,7 +115,7 @@
     // A Test level may coexist with an explicit rejection or a pending application.
     if (levels.size > 1 || Number(denied) + Number(pending) + Number(approved) > 1) return { state: 'unknown' };
     const other = body.split('\n').filter(line => line !== denial).join('\n');
-    if (/not approved|denied|rejected|re-?apply|未获批准|拒绝|重新申请/i.test(other)) return { state: 'unknown' };
+    if (/not approved|denied|rejected|未获批准|拒绝/i.test(other)) return { state: 'unknown' };
     if (pending) return { state: 'pending' };
     if (/under review|\bpending\b|submitted|正在审核|审核中|待审|已提交/i.test(body)) return { state: 'unknown' };
     if (denied) return { state: 'denied' };
@@ -130,6 +130,39 @@
     return { state: 'test' };
   }
 
+  let consentClickAt = 0;
+  function acceptCloudTerms() {
+    if (Date.now() - consentClickAt < 800) return true;
+    const roots = [document];
+    for (let index = 0; index < roots.length; index += 1) {
+      for (const el of roots[index].querySelectorAll('*')) if (el.shadowRoot) roots.push(el.shadowRoot);
+    }
+    for (const root of roots) {
+      const dialogs = Array.from(root.querySelectorAll(
+        'mat-dialog-container,[role=dialog],[role=alertdialog],dialog[open],[aria-modal=true]'
+      )).filter(visible);
+      for (const dialog of dialogs) {
+        if (!/I agree to the (?:Google Cloud|Google Cloud Platform) Terms of Service/i.test(dialog.innerText || '')) continue;
+        const agree = Array.from(dialog.querySelectorAll('button,[role=button]')).filter(visible)
+          .find(el => /^Agree and continue$/i.test(clean(el.innerText || el.getAttribute('aria-label'))));
+        if (!agree) continue;
+        const terms = Array.from(dialog.querySelectorAll('mat-checkbox')).find(el =>
+          el.getAttribute('formcontrolname') === 'umbrella' || /I agree to/i.test(el.innerText || el.textContent || ''));
+        const input = terms?.querySelector('input[type=checkbox]');
+        const checked = terms?.classList.contains('mat-mdc-checkbox-checked') || input?.checked;
+        if (!checked && terms) (input || terms).click();
+        const clickAgree = () => {
+          if (agree.isConnected && !agree.disabled && !agree.matches('[disabled]')) agree.click();
+        };
+        if (agree.disabled || agree.matches('[disabled]')) setTimeout(clickAgree, 350);
+        else clickAgree();
+        consentClickAt = Date.now();
+        return true;
+      }
+    }
+    return false;
+  }
+
   function observe({ email, project }) {
     const url = new URL(location.href);
     const projects = url.searchParams.getAll('project');
@@ -139,12 +172,16 @@
         || typeof project !== 'string' || !/^[a-z][a-z0-9-]{4,28}[a-z0-9]$/.test(project)
         || projects.length !== 1 || projects[0] !== project) return { state: 'mismatch' };
     if (document.readyState !== 'complete' || !document.body) return { state: 'loading' };
-    const page = controls(email, project);
-    if (!page) return { state: 'mismatch' };
     const body = document.body.innerText.split(/\r?\n/).map(clean).filter(Boolean).join('\n');
     if (/permission denied|insufficient permissions|missing required permission|权限遭拒|缺少.{0,20}权限|权限不足/i.test(body)) {
       return { state: 'permissions' };
     }
+    if (/I agree to the (?:Google Cloud|Google Cloud Platform) Terms of Service/i.test(body)
+        && /Agree and continue/i.test(body) && acceptCloudTerms()) {
+      return { state: 'loading' };
+    }
+    const page = controls(email, project);
+    if (!page) return { state: 'mismatch' };
     // Product pages mention "Terms of Service" in normal descriptive copy; only
     // an actual consent action/notice (agree and continue, I agree to, accept
     // the terms) is a manual gate.

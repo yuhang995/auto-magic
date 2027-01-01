@@ -436,7 +436,10 @@ class Checkpoint:
         before_waiting = job.get("waiting")
         job.setdefault("used", []).append(action)
         job["waiting"] = action
-        digest = sha256(f"api-v1/{job['project']}/{action}".encode()).hexdigest()
+        intent_key = f"api-v1/{job['project']}/{action}"
+        if job.get("shared_project") and action == "invite":
+            intent_key = f"api-v2/{job['project']}/{action}/{self.task.params.get('cid') or self.state.get('cid') or ''}"
+        digest = sha256(intent_key.encode()).hexdigest()
         try:
             with self.saving(message, "running") as (db, _):
                 created = db.execute("INSERT OR IGNORE INTO ads_api_intents VALUES (?)", (digest,))
@@ -471,7 +474,10 @@ class Checkpoint:
         if action in used:
             used.remove(action)
         job.pop("waiting", None)
-        digest = sha256(f"api-v1/{job['project']}/{action}".encode()).hexdigest()
+        intent_key = f"api-v1/{job['project']}/{action}"
+        if job.get("shared_project") and action == "invite":
+            intent_key = f"api-v2/{job['project']}/{action}/{self.task.params.get('cid') or self.state.get('cid') or ''}"
+        digest = sha256(intent_key.encode()).hexdigest()
         try:
             with self.saving(message, "running") as (db, _):
                 db.execute("DELETE FROM ads_api_intents WHERE fingerprint=?", (digest,))

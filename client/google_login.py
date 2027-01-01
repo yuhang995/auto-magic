@@ -8,8 +8,8 @@ from .google_otp import PERIOD, authenticator_code
 from .hubstudio.api import GmailCredentials
 from .storage import ClientError
 
-_SELECTIONS = {"chooser", "authenticator"}
-_STEPS = {"chooser": 1, "identifier": 2, "password": 3, "authenticator": 4, "totp": 5}
+_SELECTIONS = {"chooser", "authenticator", "passkey"}
+_STEPS = {"chooser": 1, "identifier": 2, "password": 3, "authenticator": 4, "totp": 5, "passkey": 6}
 _LOGIN_SECONDS = 40
 _TRANSITION_SECONDS = 10
 _RENDER_SECONDS = 10
@@ -83,8 +83,6 @@ class GoogleLoginBridge:
 
     def _login(self, tab: int) -> bool:
         self.attempted_tabs.add(tab)
-        end = self.clock() + _LOGIN_SECONDS
-        transition = end
         previous = 0
         credentials = None
         current_step = ""
@@ -94,7 +92,7 @@ class GoogleLoginBridge:
             self.on_pause(current_step, reason)
             return False
 
-        while self.active() and self.clock() < min(end, transition):
+        while self.active():
             state = self.bridge.send("login", action="read", tab=tab, email=self.email)
             step = state.get("state", "manual")
             page_step = state.get("step")
@@ -108,7 +106,6 @@ class GoogleLoginBridge:
             # missing/disabled controls never renew it or replay a submission.
             if waiting_for_controls(state) and _STEPS[page_step] > previous:
                 if not waiting_reason:
-                    transition = self.clock() + _RENDER_SECONDS
                     self.progress("正在等待 Google 登录页显示账号和可用控件…")
                 waiting_reason = state["reason"]
                 self.sleep(0.35)
@@ -146,7 +143,7 @@ class GoogleLoginBridge:
                 value = authenticator_code(credentials.otp_secret, now)
             if not value and step not in _SELECTIONS:
                 return pause("password-unavailable" if step == "password" else "invalid-entry")
-            if not self.active() or self.clock() >= min(end, transition):
+            if not self.active():
                 break
             result = self.bridge.send(
                 "login",
@@ -160,9 +157,6 @@ class GoogleLoginBridge:
             if result.get("state") != "submitted":
                 return pause(result.get("reason", "login-unconfirmed"))
             previous = _STEPS[step]
-            transition = self.clock() + _TRANSITION_SECONDS
         if not self.active():
             return pause("stopped")
-        if waiting_reason:
-            return pause(waiting_reason)
-        return pause("transition-timeout" if transition < end else "login-timeout")
+        return False

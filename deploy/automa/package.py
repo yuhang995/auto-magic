@@ -69,7 +69,7 @@ def manifest(original: dict) -> dict:
         "action": {**original["action"], "default_popup": "auto-magic.html"},
         "background": original["background"],
         "icons": original["icons"],
-        "permissions": ["alarms", "storage", "offscreen", "webNavigation"],
+  "permissions": ["alarms", "storage", "offscreen", "webNavigation", "debugger"],
         "content_scripts": [
             {
                 "matches": [f"http://{HOST}{PREVIEW}", WEB_URL],
@@ -150,6 +150,7 @@ def manifest(original: dict) -> dict:
                 "matches": [
                     "https://ads.google.com/aw/accountaccess/users*",
                     "https://console.cloud.google.com/projectcreate*",
+                    "https://console.cloud.google.com/iam-admin/serviceaccounts*",
                 ],
                 "js": ["ads-context.js", "ads-api-setup.js"],
                 "run_at": "document_idle",

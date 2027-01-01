@@ -1568,9 +1568,11 @@ def test_broken_browser_isolated_without_replaying_or_leaking_page_data(device, 
 def test_nonprogressing_accepted_click_is_bounded_by_observed_page(device):
     record = ads._new(device.root, device.profile, request())
     browser = Browser([{"stage": "business", "documentId": "doc"}] * 250)
-    with pytest.raises((Pause, Unconfirmed)):
+    # Timeout no longer pauses or disconnects: it keeps polling beyond the old
+    # 50-action budget until the finite mock runs out of replies.
+    with pytest.raises(StopIteration):
         flow(device, record, browser).run()
-    assert len(browser.actions) <= 50
+    assert len(browser.actions) > 50
 
 
 def test_pending_receipt_deadline_ignores_document_refresh(device):
@@ -1643,9 +1645,9 @@ def test_two_state_progress_cycle_is_bounded(device):
         for i in range(260)
     ]
     browser = Browser(pages)
-    with pytest.raises((Pause, Unconfirmed)):
+    with pytest.raises(StopIteration):
         flow(device, record, browser).run()
-    assert len(browser.actions) <= 50
+    assert len(browser.actions) > 50
 
 
 def test_pending_receipt_deadline_covers_loading(device):

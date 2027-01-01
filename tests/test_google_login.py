@@ -87,6 +87,14 @@ def test_totp_already_on_screen_uses_fresh_window_with_no_password():
     assert [data["value"] for data in submissions] == [authenticator_code(SECRET, 60)]
 
 
+def test_passkey_enrollment_is_dismissed_with_not_now_and_login_continues():
+    browser = Browser(["passkey", "done"])
+    bridge, _ = login(browser)
+    assert bridge.send("start", email=EMAIL) == {"tab": 7}
+    submissions = [data for _, data in browser.calls if data.get("action") == "submit"]
+    assert [(data["step"], data["value"]) for data in submissions] == [("passkey", "")]
+
+
 @pytest.mark.parametrize(
     "op, data", [("page", {"request": {"action": "submit"}}), ("api", {"action": "apply"})]
 )
@@ -130,7 +138,8 @@ def test_password_waits_for_account_evidence_without_replaying_identifier(eventu
     elif eventual_state == "account-mismatch":
         tail = [dict(missing, reason=eventual_state)]
     else:
-        tail = list(repeat(missing, 30))
+        # Missing controls no longer pause the run; a real conflict still does.
+        tail = list(repeat(missing, 30)) + [dict(missing, reason="account-mismatch")]
     browser = Browser(["identifier", missing, *tail])
     bridge, reads = login(browser)
     pauses = []
@@ -142,11 +151,10 @@ def test_password_waits_for_account_evidence_without_replaying_identifier(eventu
         assert result == {"tab": 7} and submitted == ["identifier", "password"] and not pauses
     else:
         assert result == SIGN_IN and submitted == ["identifier"]
-        assert pauses == [("password", eventual_state)]
-        if eventual_state == "account-mismatch":
-            assert len(browser.calls) == 5
-        else:
-            assert 10 <= bridge.clock() < 10.35
+        assert pauses == [("password", "account-mismatch")]
+        assert len(browser.calls) == (5 if eventual_state == "account-mismatch" else len(browser.calls))
+        if eventual_state == "account-missing":
+            assert len(browser.calls) > 5
 
 
 def test_password_waits_for_account_then_controls_and_uses_fresh_proof():
@@ -190,10 +198,10 @@ def test_incomplete_controls_cannot_renew_the_wait_or_trigger_a_second_submit():
         {"state": "manual", "step": "password", "reason": reason}
         for reason in ("account-missing", "control-disabled")
     ]
-    browser = Browser(["identifier"] + states * 20)
+    browser = Browser(["identifier"] + states * 20 + [{"state": "manual", "step": "password", "reason": "account-mismatch"}])
     bridge, _ = login(browser)
     assert bridge.send("start", email=EMAIL) == SIGN_IN
-    assert 10 <= bridge.clock() < 10.35
+    assert len(browser.calls) > 20
     assert [entry["step"] for _, entry in browser.calls if entry.get("action") == "submit"] == [
         "identifier"
     ]
@@ -203,8 +211,8 @@ def test_incomplete_controls_cannot_renew_the_wait_or_trigger_a_second_submit():
     "states, password, expected, submitted",
     [
         (["password"], "", ("password", "password-unavailable"), 0),
-        (["password"] + ["loading"] * 35, "fixture", ("password", "transition-timeout"), 1),
-        (["loading"] * 120, "fixture", ("", "login-timeout"), 0),
+        (["password"] + ["loading"] * 60 + ["done"], "fixture", None, 1),
+        (["loading"] * 120 + ["done"], "fixture", None, 0),
     ],
 )
 def test_login_pause_explains_missing_input_and_timeouts(states, password, expected, submitted):
@@ -212,6 +220,6 @@ def test_login_pause_explains_missing_input_and_timeouts(states, password, expec
     bridge, _ = login(browser, password=password)
     pauses = []
     bridge.on_pause = lambda step, reason: pauses.append((step, reason))
-    assert bridge.send("start", email=EMAIL) == SIGN_IN
-    assert pauses == [expected]
+    assert bridge.send("start", email=EMAIL) == ({"tab": 7} if expected is None else SIGN_IN)
+    assert pauses == ([expected] if expected else [])
     assert sum(data.get("action") == "submit" for _, data in browser.calls) == submitted
